@@ -33,17 +33,14 @@ shorter step:
                                     it (Chapter 8's jump pad). Clamping
                                     whenever he moved lets every update pass.
 """
+from pathlib import Path
 import struct
 import sys
 
 BASE = 0x00100000
 PATCHES = [
-    (0x0048A7E4, 0xE3A0001E, 0xE3A0003C),
-    (0x0048A7EC, 0xE3A00002, 0xE3A00001),
-    (0x0091041C, 0xE2022001, 0xE3A02000),
-    (0x00828E8C, 0xE08160A0, 0xE0816000),
-    (0x00828E30, 0x40000000, 0x3F800000),
-    (0x0057A98C, 0xE1D80FA0, 0xE1B00008),
+    tuple(int(word, 16) for word in line.split())
+    for line in (Path(__file__).resolve().parent.parent / "patches" / "60fps.txt").read_text().splitlines()
 ]
 
 

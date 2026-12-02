@@ -11,10 +11,13 @@ pub mod hints;
 pub mod idle;
 pub mod spin;
 pub mod kernel;
+mod kiu_frame_rate;
 pub mod loader;
 pub mod memory;
 pub mod microphone;
 pub mod mods;
+#[cfg(feature = "ps5-bringup")]
+mod ps5_bringup;
 pub mod replay;
 pub mod room;
 pub mod recompiled;
@@ -54,6 +57,8 @@ pub struct Config {
     pub data_dir: Option<std::path::PathBuf>,
     /// draw on the host GPU thru Vulkan when there's one that can
     pub hardware_renderer: bool,
+    /// Apply the verified USA game patch for one game update per refresh.
+    pub kiu_60fps: bool,
     /// swap the title's textures for the texture pack in its mods folder, needs the host GPU
     pub texture_packs: bool,
     /// the title's update CIA, whose code and data it runs
@@ -97,6 +102,7 @@ impl Default for Config {
             find_recompiled: false,
             data_dir: None,
             hardware_renderer: false,
+            kiu_60fps: false,
             texture_packs: true,
             update: None,
             dlc: Vec::new(),
@@ -265,6 +271,11 @@ pub struct HostTimings {
     /// Nested inside system calls; do not add this to the other spans.
     pub gpu_commands: HostSpan,
     pub syscalls: BTreeMap<u32, HostSpan>,
+    /// Service requests by service and command, nested inside svcSendSyncRequest.
+    pub services: BTreeMap<(String, u16), HostSpan>,
+    /// Also time each interpreted step, hook and compiled run. Reading the clock that
+    /// often costs more than the work on some hosts (the PS5), so it is opt-in.
+    pub per_step: bool,
 }
 
 #[derive(Default)]
@@ -274,7 +285,7 @@ pub struct HostSpan {
 }
 
 impl HostSpan {
-    fn record(&mut self, start: std::time::Instant) {
+    pub(crate) fn record(&mut self, start: std::time::Instant) {
         self.calls += 1;
         self.elapsed += start.elapsed();
     }
@@ -598,7 +609,7 @@ impl System {
         }
 
         if self.aim_mouse.is_some() {
-            let start = self.host_timings.as_ref().map(|_| std::time::Instant::now());
+            let start = self.host_timings.as_ref().filter(|timing| timing.per_step).map(|_| std::time::Instant::now());
             aim_mouse::apply(self, pc);
             if let (Some(timing), Some(start)) = (&mut self.host_timings, start) {
                 timing.hooks.record(start);
@@ -628,7 +639,7 @@ impl System {
                     }
                 }
                 self.sync_gpu_for_cpu();
-                let start = self.host_timings.as_ref().map(|_| std::time::Instant::now());
+                let start = self.host_timings.as_ref().filter(|timing| timing.per_step).map(|_| std::time::Instant::now());
                 let exit = self.cpu.step(&mut self.memory);
                 if let (Some(timing), Some(start)) = (&mut self.host_timings, start) {
                     timing.interpreted.record(start);
@@ -697,7 +708,7 @@ impl System {
         // the lib stays out of the system while its code runs, so an svc the code runs in place gets the system to itself
         let library = self.recompiled.take()?;
         self.sync_gpu_for_cpu();
-        let start = self.host_timings.as_ref().map(|_| std::time::Instant::now());
+        let start = self.host_timings.as_ref().filter(|timing| timing.per_step).map(|_| std::time::Instant::now());
         let (ran, stop, event) = library.run(self, budget, deadline, event, limit);
         if let (Some(timing), Some(start)) = (&mut self.host_timings, start) {
             timing.compiled.record(start);
@@ -1858,8 +1869,51 @@ unsafe fn sync_for_cpu(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr
         addr.wrapping_add(len)
     );
     let gpu = unsafe { &mut *(gpu as *mut Gpu) };
+    let start = std::time::Instant::now();
     gpu.sync_depth(&mut GuestMemory { memory, linear_base, writes: 0 }, addr, len);
+    GPU_SYNC_TIMES.record_read(start);
 }
+
+/// Host time spent writing GPU drawing back to guest memory for CPU access, nested in
+/// whatever path triggered it (usually compiled code).
+pub struct GpuSyncTimes {
+    pub reads: std::sync::atomic::AtomicU64,
+    pub read_nanos: std::sync::atomic::AtomicU64,
+    pub writes: std::sync::atomic::AtomicU64,
+    pub write_nanos: std::sync::atomic::AtomicU64,
+}
+
+impl GpuSyncTimes {
+    fn record_read(&self, start: std::time::Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reads.fetch_add(1, Relaxed);
+        self.read_nanos.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    fn record_write(&self, start: std::time::Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.writes.fetch_add(1, Relaxed);
+        self.write_nanos.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// (reads, read ms, writes, write ms) since the last call
+    pub fn take(&self) -> (u64, f64, u64, f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.reads.swap(0, Relaxed),
+            self.read_nanos.swap(0, Relaxed) as f64 / 1e6,
+            self.writes.swap(0, Relaxed),
+            self.write_nanos.swap(0, Relaxed) as f64 / 1e6,
+        )
+    }
+}
+
+pub static GPU_SYNC_TIMES: GpuSyncTimes = GpuSyncTimes {
+    reads: std::sync::atomic::AtomicU64::new(0),
+    read_nanos: std::sync::atomic::AtomicU64::new(0),
+    writes: std::sync::atomic::AtomicU64::new(0),
+    write_nanos: std::sync::atomic::AtomicU64::new(0),
+};
 
 /// writes back what the GPU drew over a range, for a cpu write landing on it
 ///
@@ -1873,7 +1927,9 @@ unsafe fn sync_for_cpu_write(gpu: *mut (), linear_base: u32, memory: &mut Memory
         addr.wrapping_add(len)
     );
     let gpu = unsafe { &mut *(gpu as *mut Gpu) };
+    let start = std::time::Instant::now();
     gpu.sync_memory(&mut GuestMemory { memory, linear_base, writes: 0 }, addr, len);
+    GPU_SYNC_TIMES.record_write(start);
 }
 
 impl Drop for System {

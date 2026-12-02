@@ -308,7 +308,7 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     let archive = host_archive_for(system, archive_id, path).ok_or(errors::FS_NOT_FOUND)?;
     if archive_id == ARCHIVE_SDMC {
         // the SD card is just there
-        let _ = std::fs::create_dir_all(archive.resolve("").unwrap_or_default());
+        let _ = host_archive::create_archive_dirs(archive.resolve("").unwrap_or_default().as_path());
         return Ok(archive);
     }
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -1153,15 +1153,23 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
                 return 0;
             }
             let count = (size as u64).min(total - offset) as usize;
-            let start = (base + offset) as usize;
-            let Some(slice) = image.data().get(start..start + count) else {
-                log::warn!("fs: read past the end of the ROM image");
-                return 0;
-            };
-            // copy thru a temp so the borrow of title doesn't overlap the mutable borrow of memory (borrowck things)
-            let data = slice.to_vec();
-            system.write_from_service(dest, &data);
-            count as u32
+            let mut done = 0usize;
+            while done < count {
+                let length = (count - done).min(1024 * 1024);
+                let Some(start) = base.checked_add(offset).and_then(|start| start.checked_add(done as u64)) else {
+                    break;
+                };
+                let Some(destination) = dest.checked_add(done as u32) else { break };
+                match image.read_range(start, length) {
+                    Ok(data) => system.write_from_service(destination, &data),
+                    Err(error) => {
+                        log::warn!("fs: ROM read failed: {error}");
+                        break;
+                    }
+                }
+                done += length;
+            }
+            done as u32
         }
         FileBacking::Host(path) => {
             let mut data = vec![0u8; size as usize];
@@ -1180,7 +1188,8 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         }
         FileBacking::Layered(layered, image) => {
             let mut data = vec![0u8; (size as u64).min(layered.len().saturating_sub(offset)) as usize];
-            let count = layered.read(image.data(), offset, &mut data);
+            let Some(mapped) = image.mapped_data() else { return 0 };
+            let count = layered.read(mapped, offset, &mut data);
             system.write_from_service(dest, &data[..count]);
             count as u32
         }

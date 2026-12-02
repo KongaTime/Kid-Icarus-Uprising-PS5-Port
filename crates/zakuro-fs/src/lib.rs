@@ -15,8 +15,11 @@ pub mod romfs_build;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
 
@@ -81,41 +84,81 @@ pub enum FsError {
     PatchMismatch,
 }
 
-/// a memory mapped ROM file, games are up to 4 GiB so nothing gets read eagerly
+/// A read-only ROM kept as either a host mapping or a file read in bounded ranges.
 pub struct RomImage {
     path: PathBuf,
-    map: Mmap,
+    backing: ImageBacking,
+    len: usize,
+}
+
+enum ImageBacking {
+    Mapped(Mmap),
+    Streamed(Mutex<File>),
 }
 
 impl std::fmt::Debug for RomImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.map.len()).finish()
+        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.len).finish()
     }
 }
 
 impl RomImage {
     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
         let path = path.as_ref().to_path_buf();
-        let file = std::fs::File::open(&path)?;
-        // safe bc the ROM is a regular file we only ever read
+        let file = File::open(&path)?;
+        // The ROM is a regular file opened read-only.
         let map = unsafe { Mmap::map(&file)? };
-        Ok(RomImage { path, map })
+        let len = map.len();
+        Ok(RomImage { path, backing: ImageBacking::Mapped(map), len })
+    }
+
+    pub fn open_streamed(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = File::open(&path)?;
+        // Avoid struct stat: its layout differs between FreeBSD and Prospero.
+        let len = usize::try_from(file.seek(SeekFrom::End(0))?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ROM file is too large"))?;
+        Ok(RomImage { path, backing: ImageBacking::Streamed(Mutex::new(file)), len })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn data(&self) -> &[u8] {
-        &self.map
+    pub fn mapped_data(&self) -> Option<&[u8]> {
+        match &self.backing {
+            ImageBacking::Mapped(map) => Some(map),
+            ImageBacking::Streamed(_) => None,
+        }
+    }
+
+    pub fn read_range(&self, offset: u64, count: usize) -> Result<Cow<'_, [u8]>, FsError> {
+        let start = usize::try_from(offset).ok();
+        let range = start.and_then(|start| start.checked_add(count).map(|end| start..end))
+            .filter(|range| range.end <= self.len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "ROM range exceeds file size"))?;
+        match &self.backing {
+            ImageBacking::Mapped(map) => Ok(Cow::Borrowed(&map[range])),
+            ImageBacking::Streamed(file) => {
+                // This also bounds allocations for corrupt metadata or guest file requests.
+                if count > 32 * 1024 * 1024 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "ROM read exceeds 32 MiB").into());
+                }
+                let mut file = file.lock().map_err(|_| io::Error::other("ROM file lock poisoned"))?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; count];
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len == 0
     }
 }
 
@@ -126,6 +169,7 @@ pub struct Title {
     ncch_offset: u64,
     pub ncch: NcchHeader,
     pub exheader: ExHeader,
+    exheader_raw: [u8; ExHeader::HASHED_SIZE],
     pub exefs: ExeFs,
     exefs_offset: u64,
     pub romfs: Option<RomFs>,
@@ -145,10 +189,10 @@ pub struct Update {
 impl Update {
     pub fn load(path: impl AsRef<Path>) -> Result<Update, FsError> {
         let image = Arc::new(RomImage::open(path)?);
-        if !Cia::detect(image.data()) {
+        if !Cia::detect(image.mapped_data().expect("opened with a file mapping")) {
             return Err(FsError::BadCia("an update comes as a CIA"));
         }
-        let cia = Cia::read(image.data())?;
+        let cia = Cia::read(image.mapped_data().expect("opened with a file mapping"))?;
         if cia.kind() != TitleKind::Update {
             return Err(FsError::BadCia("it is not an update"));
         }
@@ -174,10 +218,10 @@ pub struct Dlc {
 impl Dlc {
     pub fn load(path: impl AsRef<Path>) -> Result<Dlc, FsError> {
         let image = Arc::new(RomImage::open(path)?);
-        if !Cia::detect(image.data()) {
+        if !Cia::detect(image.mapped_data().expect("opened with a file mapping")) {
             return Err(FsError::BadCia("DLC comes as a CIA"));
         }
-        let cia = Cia::read(image.data())?;
+        let cia = Cia::read(image.mapped_data().expect("opened with a file mapping"))?;
         if cia.kind() != TitleKind::Dlc {
             return Err(FsError::BadCia("it is not DLC"));
         }
@@ -195,7 +239,7 @@ impl Dlc {
     /// none when the file leaves the content out or it has no readable RomFS
     pub fn romfs(&self, index: u16) -> Option<(u64, u64)> {
         let offset = self.contents.iter().find(|content| content.index == index)?.offset?;
-        let data = self.image.data();
+        let data = self.image.mapped_data().expect("opened with a file mapping");
         let ncch = NcchHeader::parse(data.get(offset as usize..)?).ok()?;
         if !ncch.has_romfs() || (!ncch.is_decrypted() && ncch.crypto_method() != 0) {
             return None;
@@ -208,7 +252,7 @@ impl Dlc {
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
         let image = Arc::new(RomImage::open(path)?);
-        let data = image.data();
+        let data = image.mapped_data().expect("opened with a file mapping");
 
         let ncch_offset = if Ncsd::detect(data) {
             let ncsd = Ncsd::parse(data)?;
@@ -230,26 +274,44 @@ impl Title {
         Title::from_image(image, ncch_offset)
     }
 
+    /// Open a cartridge dump with bounded reads and no file-backed mappings.
+    pub fn load_streamed(path: impl AsRef<Path>) -> Result<Title, FsError> {
+        let image = Arc::new(RomImage::open_streamed(path)?);
+        let partition = {
+            let header = image.read_range(0, ncsd::MEDIA_UNIT as usize)?;
+            if !Ncsd::detect(&header) {
+                return Err(FsError::UnknownFormat);
+            }
+            Ncsd::parse(&header)?.executable_partition()?
+        };
+        Self::from_image(image, partition.offset)
+    }
+
     /// the title whose NCCH is at ncch_offset in image
     fn from_image(image: Arc<RomImage>, ncch_offset: u64) -> Result<Title, FsError> {
-        let data = image.data();
-        let ncch_data = data.get(ncch_offset as usize..).ok_or(FsError::NoExecutablePartition)?;
-        let ncch = NcchHeader::parse(ncch_data)?;
+        let ncch = NcchHeader::parse(&image.read_range(ncch_offset, NcchHeader::SIZE)?)?;
 
         if !ncch.is_decrypted() && ncch.crypto_method() != 0 {
             return Err(FsError::Encrypted(ncch.crypto_method()));
         }
 
-        let exheader_raw = &ncch_data[NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE];
-        let exheader = ExHeader::parse(exheader_raw)?;
+        let mut exheader_raw = [0; ExHeader::HASHED_SIZE];
+        exheader_raw.copy_from_slice(&image.read_range(
+            ncch_offset + NcchHeader::SIZE as u64,
+            ExHeader::HASHED_SIZE,
+        )?);
+        let exheader = ExHeader::parse(&exheader_raw)?;
 
         let exefs_offset = ncch_offset + ncch.exefs_offset;
-        let exefs = ExeFs::parse(&data[exefs_offset as usize..])?;
+        let exefs = ExeFs::parse(&image.read_range(exefs_offset, exefs::HEADER_SIZE as usize)?)?;
 
-        // a game reads its data from the RomFS, w/o one it stops on its first file
         let romfs = if ncch.has_romfs() {
-            let fs = RomFs::parse(data, ncch_offset + ncch.romfs_offset)
-                .map_err(|error| FsError::UnreadableRomFs(error.to_string()))?;
+            let offset = ncch_offset + ncch.romfs_offset;
+            let fs = if let Some(data) = image.mapped_data() {
+                RomFs::parse(data, offset)
+            } else {
+                RomFs::parse_streamed(&image, offset, ncch.romfs_size)
+            }.map_err(|error| FsError::UnreadableRomFs(error.to_string()))?;
             Some(fs)
         } else {
             None
@@ -260,6 +322,7 @@ impl Title {
             ncch_offset,
             ncch,
             exheader,
+            exheader_raw,
             exefs,
             exefs_offset,
             romfs,
@@ -292,8 +355,7 @@ impl Title {
         if let Some(update) = &self.update {
             return update.title.exheader_bytes();
         }
-        let start = self.ncch_offset as usize + NcchHeader::SIZE;
-        &self.image.data()[start..start + ExHeader::HASHED_SIZE]
+        &self.exheader_raw
     }
 
     /// lays the mod in dir over the RomFS, returns what it changed if it changed anything
@@ -306,7 +368,10 @@ impl Title {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
         };
-        let layered = layered::Layered::stack(romfs, self.image.data(), dirs)?;
+        let Some(mapped) = self.image.mapped_data() else {
+            return Ok(None);
+        };
+        let layered = layered::Layered::stack(romfs, mapped, dirs)?;
         let changes = layered.as_ref().map(|layered| layered.changes);
         self.layered = layered.map(std::sync::Arc::new);
         Ok(changes)
@@ -321,14 +386,13 @@ impl Title {
     }
 
     /// raw bytes of an ExeFS entry, from the update when it has it
-    pub fn exefs_file(&self, name: &str) -> Option<&[u8]> {
+    pub fn exefs_file(&self, name: &str) -> Option<Cow<'_, [u8]>> {
         if let Some(file) = self.update.as_ref().and_then(|update| update.title.exefs_file(name)) {
             return Some(file);
         }
         let entry = self.exefs.find(name)?;
-        let start = (self.exefs_offset + exefs::HEADER_SIZE + entry.offset) as usize;
-        let end = start.checked_add(entry.size as usize)?;
-        self.image.data().get(start..end)
+        let start = self.exefs_offset.checked_add(exefs::HEADER_SIZE)?.checked_add(entry.offset)?;
+        self.image.read_range(start, usize::try_from(entry.size).ok()?).ok()
     }
 
     /// the executable image, decompressed if the exheader says it's BLZ'd, the update's when there's one
@@ -338,22 +402,22 @@ impl Title {
         }
         let raw = self.exefs_file(".code").ok_or(FsError::NoCode)?;
         if self.exheader.compress_code {
-            lz77::decompress(raw)
+            lz77::decompress(&raw)
         } else {
-            Ok(raw.to_vec())
+            Ok(raw.into_owned())
         }
     }
 
     /// reads len bytes at offset from a RomFS file
-    pub fn read_romfs(&self, file: &romfs::FileEntry, offset: u64, len: usize) -> Option<&[u8]> {
+    pub fn read_romfs(&self, file: &romfs::FileEntry, offset: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         let fs = self.romfs.as_ref()?;
         if offset >= file.data_size {
-            return Some(&[]);
+            return Some(Cow::Borrowed(&[]));
         }
         let avail = (file.data_size - offset) as usize;
         let len = len.min(avail);
         let start = (fs.file_data_offset(file) + offset) as usize;
-        self.image.data().get(start..start.checked_add(len)?)
+        self.image.read_range(start as u64, len).ok()
     }
 
     pub fn program_id(&self) -> u64 {
@@ -412,7 +476,7 @@ mod addon_tests {
         let image = dlc.image();
         for (index, path, data) in [(0, "quests/1.bin", &b"one"[..]), (2, "quests/3.bin", b"three")] {
             let (offset, size) = dlc.romfs(index).unwrap();
-            let window = &image.data()[offset as usize..(offset + size) as usize];
+            let window = &image.mapped_data().expect("opened with a file mapping")[offset as usize..(offset + size) as usize];
             let romfs = RomFs::parse_level3(window, 0).unwrap();
             let file = romfs.lookup(path).unwrap();
             let at = romfs.file_data_offset(&file) as usize;

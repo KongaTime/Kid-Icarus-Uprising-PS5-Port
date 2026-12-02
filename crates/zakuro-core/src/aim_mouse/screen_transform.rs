@@ -769,6 +769,13 @@ const POWERS: &[(&str, [f32; 4])] = &[
     ("MenEquipBt0211", [146.0, 24.0, 174.0, 170.0]),
     ("MenEquipBt0205", [60.0, 192.0, 260.0, 48.0]),
     ("MenEquipBt9999", [0.0, 190.0, 60.0, 50.0]),
+    // the piece being placed, which blinks between two models, and the board's
+    // marks under it (seen in the bottom scene on PS5): drawn over the board at
+    // its scale, or the held piece was invisible on the top screen
+    ("MenEquipBt0215", [0.0, 0.0, 320.0, 240.0]),
+    ("MenEquipBt0216", [0.0, 0.0, 320.0, 240.0]),
+    ("MenEquipBt0220", [0.0, 0.0, 320.0, 240.0]),
+    ("MenEquipBt0221", [0.0, 0.0, 320.0, 240.0]),
 ];
 
 const HINT_BOTTOM: Option<[f32; 4]> = Some([0.0, 210.0, 400.0, 30.0]);

@@ -50,13 +50,13 @@ as "look first". Nothing has been checked with a real mouse on Windows yet.
 | Armory — Redeem Hearts | ? | ✅ | ✅ | ? | No toml rows of its own; may share Gear's. |
 | Armory — Convert to Hearts | ? | ✅ | ✅ | ? | Same as Redeem Hearts. |
 | Armory — Fuse Weapons | ✅ | ✅ | ✅ | ✅ | Layers in code; both screens split. |
-| Armory — Powers | ✅ | ✅ | ✅ | ? | Layers in code (`POWERS_TOP`); entry froze once (fixed 16 Nov), recheck. |
+| Armory — Powers | ✅ | ✅ | ✅ | ? | Layers in code (`POWERS_TOP`); entry froze once (fixed 16 Nov), recheck. The held piece (`MenEquipBt0215`/`0216`) and board marks (`0220`/`0221`) are in `POWERS` since 30 Nov (they were invisible on the top screen). |
 | Armory — Weapons | ✅ | ✅ | ✅ | ? | Category filter is a Dialog. |
 | Armory — Categories | ✅ | ✅ | ✅ | ? | |
 | Practice Range | ✅ | ✅ | ✅ | ? | |
 | Idol Toss (Solo) | ◐ | ? | ◐ | ✅ | Parts are touch-only (click = touch). Mist and black ground off; `placed_scripted_text_omits_the_same_colour_offset_copy` fails. |
 | Idol Toss (Vault) | ◐ | ? | ◐ | ✅ | Same as Solo. |
-| Treasure Hunt | ✅ | ? | ◐ | ? | Tiles are touch-only. |
+| Treasure Hunt | ✅ | ? | ◐ | ? | Tiles are touch-only. The default grid placement covers the challenge text at 16:9; the PS5 build moves the grid left (`ps5_bringup.rs`). |
 | Vault | ✅ | ✅ | ✅ | ? | |
 | Idols | ✅ | ◐ | ✅ | ✅ | Idol View orbits on a stick; the viewer has no Outline of its own. |
 | Power Portrait | ◐ | ☐ | ◐ | ☐ | Top split recorded; no Outline, a click is a touch. |

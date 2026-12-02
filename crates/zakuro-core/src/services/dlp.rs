@@ -284,7 +284,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 /// starts the service and reads the child off the card
 fn initialize(system: &mut System, most: u8) {
     let child = system.title.as_ref().and_then(|title| {
-        let image = title.image().data();
+        let image = title.image().mapped_data()?;
         let (offset, size) = zakuro_fs::dlp::child_cia(image)?;
         let cia = image.get(offset as usize..(offset + size) as usize)?;
         let title_id = zakuro_fs::Cia::read(cia).ok()?.title_id;

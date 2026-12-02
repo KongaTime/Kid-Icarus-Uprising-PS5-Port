@@ -531,6 +531,15 @@ fn process_command_queue(system: &mut System) {
 }
 
 fn execute_command(system: &mut System, command: GxCommand) {
+    let start = system.host_timings.as_ref().map(|_| std::time::Instant::now());
+    let id = command.id;
+    run_command(system, command);
+    if let (Some(timing), Some(start)) = (&mut system.host_timings, start) {
+        timing.services.entry(("GX".to_owned(), u16::from(id))).or_default().record(start);
+    }
+}
+
+fn run_command(system: &mut System, command: GxCommand) {
     log::trace!(
         "gx command 0x{:02X}: {:08X?}",
         command.id,

@@ -414,7 +414,18 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
 }
 
 /// where Linux distros put Noto's Japanese fonts, the medium weight closest to the console's, or else whatever fontconfig picks
-#[cfg(all(unix, not(target_os = "macos")))]
+// The PS5 title has no Fontconfig or desktop font paths. It uses the
+// existing shared-font fallback unless the user provides a dumped font.
+#[cfg(all(target_os = "freebsd", feature = "ps5-bringup"))]
+fn font_candidates() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(all(target_os = "freebsd", feature = "ps5-bringup"))
+))]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folders = ["/usr/share/fonts/noto-cjk", "/usr/share/fonts/opentype/noto", "/usr/share/fonts/google-noto-cjk", "/usr/share/fonts/noto"];
     let mut paths: Vec<std::path::PathBuf> = ["NotoSansCJK-Medium.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"]

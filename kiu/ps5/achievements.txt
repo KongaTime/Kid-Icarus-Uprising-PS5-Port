@@ -1,0 +1,21 @@
+# The PS5 port's achievements: id|name|description, in the order they are listed.
+# Read by crates/zakuro-core/src/ps5_achievements.rs (what unlocks each id) and by
+# the ps5_menu_assets example (the banner text). An id's rule lives in the code.
+first-flight|First Flight|Start your first battle.
+chapter-1|Off to a Flying Start|Clear Chapter 1.
+chapter-5|Rising Angel|Clear Chapter 5.
+chapter-9|Medusa's Downfall|Clear Chapter 9.
+chapter-15|Halfway to Heaven|Clear Chapter 15.
+chapter-20|Against the Odds|Clear Chapter 20.
+chapter-25|Uprising|Clear Chapter 25.
+clears-10|Veteran Angel|Clear 10 chapters.
+clears-25|Seasoned Soldier|Clear 25 chapters.
+powers-25|Power Player|Use 25 powers in battle.
+gyro-5|Steady Hands|Aim with the gyro for 5 minutes.
+treasure|Treasure Hunter|Visit Palutena's Treasure Hunt.
+fuse|Weapon Smith|Visit the Fuse Weapons altar.
+idols|Collector|Open the Idol collection.
+cauldron|Turn Up the Heat|Visit the Fiend's Cauldron.
+hour-1|Dedicated|Play for 1 hour.
+hour-10|Devoted|Play for 10 hours.
+champion|Goddess's Champion|Unlock every other achievement.

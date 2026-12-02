@@ -1752,6 +1752,9 @@ pub(super) fn navigate(system: &mut System, pc: u32) {
 impl AimMouse {
     pub(super) fn menu_age(&self) -> u64 { 3 + if self.menus_on_top { self.menu_top.duration } else { 0 } }
 
+    /// the chapter Chapter Select has outlined (its number, from 1), while it is drawn
+    pub fn outlined_chapter(&self) -> Option<u32> { self.menu_top.chapter_outlined }
+
     pub fn menus_top_dragging(&self) -> bool { self.menu_top.grab.is_some() || self.idol_view.dragging() || self.idol_view.panning() }
 
     pub fn clear_menus_top_pointer(&mut self) {
@@ -3353,7 +3356,7 @@ mod tests {
         system.memory.map(bottom, 0x20000000, 0x1000, crate::memory::Permission::RW, crate::memory::MemoryState::Private);
         system.memory.write_bytes(bottom + 0x40, &scene.to_le_bytes());
         system.memory.write_bytes(scene + SCENE_LAYERS, &(bottom + 0x200).to_le_bytes());
-        for (screen, details) in [(14, 4), (18, 6)] {
+        for (screen, details) in [(14, 4), (18, 10)] {
             let parts = layout(screen, 400.0).1;
             assert_eq!(draw_order(&mut system, bottom, &parts, true, true, &[]).last(), Some(&details));
             assert!(!draw_order(&mut system, bottom, &parts, false, true, &[]).contains(&details));
@@ -3394,7 +3397,7 @@ mod tests {
     #[test]
     fn artwork_layers_skip_details_text_before_it_allocates_draw_commands() {
         let mut system = System::new(crate::Config::default());
-        for (screen, first) in [(14, 5), (18, 7)] {
+        for (screen, first) in [(14, 5), (18, 11)] {
             for part in first..first + top_layers(screen).len() {
                 let mut mouse = shown(screen);
                 mouse.menu_top.active = Some((screen, 0, 0, false));

@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ps5-bringup = []
+ps5-headless = ["ps5-bringup"]
+ps5-display = ["ps5-bringup"]
+ps5-renderer = ["ps5-bringup"]
+ps5-playtest = ["ps5-renderer"]
+ps5-audio = ["ps5-playtest"]
+ps5-60fps = ["ps5-audio"]
+ps5-aot = ["ps5-60fps"]
+
 [dependencies]
 symphonia-codec-aac = "0.6"
 symphonia-core = "0.6"

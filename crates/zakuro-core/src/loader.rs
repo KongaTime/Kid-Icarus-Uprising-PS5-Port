@@ -13,6 +13,8 @@ pub enum LoadError {
     Fs(#[from] zakuro_fs::FsError),
     #[error("the code image is too small for the segments the exheader describes")]
     ShortCodeImage,
+    #[error("60 FPS patch: {0}")]
+    FrameRatePatch(String),
 }
 
 /// is a title id the same game's, its update's or its DLC's (they share the low half)
@@ -59,11 +61,20 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
 /// the main thread's stack ends where the shared memory region starts, like the retail kernel does
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
-pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
-    let mut title = Title::load(path)?;
+pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
+    load_title(Title::load(path)?, config)
+}
+
+pub fn load_streamed(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
+    load_title(Title::load_streamed(path)?, config)
+}
+
+fn load_title(mut title: Title, mut config: Config) -> Result<System, LoadError> {
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
-    crate::mods::lay(&mut title, config.data_dir.as_deref());
+    if title.image().mapped_data().is_some() {
+        crate::mods::lay(&mut title, config.data_dir.as_deref());
+    }
     let dlc = load_dlc(&title, &config.dlc);
 
     let exheader = &title.exheader;
@@ -85,6 +96,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     // the console's region follows the title's, so a european or japanese dump finds its localized files instead of the americas'
     config.region = crate::services::cfg::region_for_product_code(&title.ncch.product_code);
 
+    #[cfg(feature = "ps5-bringup")]
+    log::info!("Initializing guest memory and kernel");
     let mut system = System::new(config);
     system.dlc = dlc;
     if let Some(data_dir) = &system.config.data_dir {
@@ -95,6 +108,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
             log::info!("{} cheats in {}, {on} of them on", system.cheats.len(), path.display());
         }
     }
+    #[cfg(feature = "ps5-bringup")]
+    log::info!("Checking game enhancements");
     let build = crate::enhancements::build(&title);
     let on = system.config.enhancements.get(&title.program_id()).cloned().unwrap_or_default();
     let enhancements = crate::enhancements::cheats(title.program_id(), &build, &on);
@@ -103,6 +118,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         log::info!("{} enhancements for this build, {build}, on: {}", enhancements.len(), if on.is_empty() { "none".to_owned() } else { on.join(", ") });
     }
     system.cheats.extend(enhancements);
+    #[cfg(feature = "ps5-bringup")]
+    log::info!("Preparing title memory");
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes);
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
@@ -112,6 +129,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     system.kernel.shared_device_memory = exheader.shared_device_memory;
 
     map_special_pages(&mut system, app_bytes);
+    #[cfg(feature = "ps5-bringup")]
+    log::info!("Mapping guest executable");
     let modded = map_code(&mut system, &title)?;
     map_stack(&mut system, exheader.stack_size);
 
@@ -192,6 +211,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     }
 
+    #[cfg(feature = "ps5-bringup")]
+    log::info!("Initializing game renderer");
     let mut on_gpu = false;
     if system.config.hardware_renderer {
         match system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), Some(title.program_id())) {
@@ -349,7 +370,18 @@ fn map_special_pages(system: &mut System, app_bytes: u32) {
 
 /// maps the code segments, says whether a mod changed them
 fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
-    let (code, modded) = crate::mods::code(title, system.config.data_dir.as_deref())?;
+    let (mut code, modded) = if title.image().mapped_data().is_some() {
+        crate::mods::code(title, system.config.data_dir.as_deref())?
+    } else {
+        (title.code()?, false)
+    };
+    if system.config.kiu_60fps {
+        crate::kiu_frame_rate::apply(title, &mut code).map_err(LoadError::FrameRatePatch)?;
+        // Match the CPU budget UprisingHack gives its 60 FPS mode.
+        system.cpu.overclock = 2;
+        log::info!("60 FPS game patch enabled (2x guest CPU budget)");
+    }
+    let modded = modded || system.config.kiu_60fps;
     let exheader = &title.exheader;
 
     let segments = [

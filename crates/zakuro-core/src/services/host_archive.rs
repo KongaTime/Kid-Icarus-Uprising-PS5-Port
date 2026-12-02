@@ -5,6 +5,51 @@ use std::path::{Path, PathBuf};
 
 use zakuro_common::result::{errors, ResultCode};
 
+#[cfg(all(target_os = "freebsd", feature = "ps5-bringup"))]
+fn path_info(path: &Path) -> (u32, u64) {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn zakuro_ps5_path_info(path: *const c_char, size: *mut u64) -> c_int;
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return (0, 0) };
+    let mut size = 0;
+    let kind = unsafe { zakuro_ps5_path_info(path.as_ptr(), &mut size) };
+    (kind as u32, size)
+}
+
+#[cfg(not(all(target_os = "freebsd", feature = "ps5-bringup")))]
+fn path_info(path: &Path) -> (u32, u64) {
+    match std::fs::metadata(path) {
+        Ok(info) if info.is_file() => (1, info.len()),
+        Ok(info) if info.is_dir() => (2, 0),
+        Ok(_) => (3, 0),
+        Err(_) => (0, 0),
+    }
+}
+
+pub(super) fn create_archive_dirs(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(all(target_os = "freebsd", feature = "ps5-bringup")))]
+    return std::fs::create_dir_all(path);
+    #[cfg(all(target_os = "freebsd", feature = "ps5-bringup"))]
+    {
+        if path_info(path).0 == 2 {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            create_archive_dirs(parent)?;
+        }
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(_) if path_info(path).0 == 2 => Ok(()),
+            Err(error) => {
+                log::error!("fs: creating directory {path:?}: {error}");
+                Err(error)
+            }
+        }
+    }
+}
+
 /// how an archive was formatted, what GetFormatInfo reports
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormatInfo {
@@ -85,16 +130,20 @@ impl HostArchive {
     }
 
     pub fn exists(&self) -> bool {
-        self.root.is_dir()
+        path_info(&self.root).0 == 2
     }
 
     /// makes the archive empty, tossing anything already in it, that's how a title makes its save the first time and how it wipes one
     pub fn format(&self, info: FormatInfo) -> Result<(), ResultCode> {
-        if self.root.exists() {
+        if path_info(&self.root).0 != 0 {
             std::fs::remove_dir_all(&self.root).map_err(io_error)?;
         }
-        std::fs::create_dir_all(&self.root).map_err(io_error)?;
-        std::fs::write(self.format_path(), info.encode()).map_err(io_error)?;
+        create_archive_dirs(&self.root).map_err(io_error)?;
+        let format = self.format_path();
+        std::fs::write(&format, info.encode()).map_err(|error| {
+            log::error!("fs: writing format metadata {format:?}: {error}");
+            io_error(error)
+        })?;
         log::info!("fs: formatted {:?}", self.root);
         Ok(())
     }
@@ -138,16 +187,16 @@ impl HostArchive {
     }
 
     fn parent_exists(host: &Path) -> bool {
-        host.parent().is_some_and(Path::is_dir)
+        host.parent().is_some_and(|path| path_info(path).0 == 2)
     }
 
     /// the host file behind path, created empty first if create is set and it doesn't exist yet
     pub fn open_file(&self, path: &str, create: bool) -> Result<PathBuf, ResultCode> {
         let host = self.resolve(path)?;
-        if host.is_file() {
+        if path_info(&host).0 == 1 {
             return Ok(host);
         }
-        if host.is_dir() {
+        if path_info(&host).0 == 2 {
             return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
         }
         if !Self::parent_exists(&host) {
@@ -162,7 +211,7 @@ impl HostArchive {
 
     pub fn create_file(&self, path: &str, size: u64) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if host.exists() {
+        if path_info(&host).0 != 0 {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
         if !Self::parent_exists(&host) {
@@ -174,7 +223,7 @@ impl HostArchive {
 
     pub fn delete_file(&self, path: &str) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if !host.is_file() {
+        if path_info(&host).0 != 1 {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
         std::fs::remove_file(host).map_err(io_error)
@@ -182,10 +231,10 @@ impl HostArchive {
 
     pub fn rename_file(&self, from: &str, to: &str) -> Result<(), ResultCode> {
         let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        if !from.is_file() {
+        if path_info(&from).0 != 1 {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
-        if to.exists() {
+        if path_info(&to).0 != 0 {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
         std::fs::rename(from, to).map_err(io_error)
@@ -193,7 +242,7 @@ impl HostArchive {
 
     pub fn create_directory(&self, path: &str) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if host.exists() {
+        if path_info(&host).0 != 0 {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
         if !Self::parent_exists(&host) {
@@ -204,7 +253,7 @@ impl HostArchive {
 
     pub fn delete_directory(&self, path: &str, recursive: bool) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if !host.is_dir() || host == self.root {
+        if path_info(&host).0 != 2 || host == self.root {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         if recursive {
@@ -218,10 +267,10 @@ impl HostArchive {
 
     pub fn rename_directory(&self, from: &str, to: &str) -> Result<(), ResultCode> {
         let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        if !from.is_dir() {
+        if path_info(&from).0 != 2 {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
-        if to.exists() {
+        if path_info(&to).0 != 0 {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
         std::fs::rename(from, to).map_err(io_error)
@@ -230,7 +279,7 @@ impl HostArchive {
     /// lists a dir, sorted by name so the order stays stable
     pub fn list(&self, path: &str) -> Result<Vec<DirectoryEntry>, ResultCode> {
         let host = self.resolve(path)?;
-        if !host.is_dir() {
+        if path_info(&host).0 != 2 {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         let mut entries: Vec<DirectoryEntry> = std::fs::read_dir(host)
@@ -287,7 +336,7 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
 }
 
 pub fn size_of(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len())
+    path_info(path).1
 }
 
 pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {

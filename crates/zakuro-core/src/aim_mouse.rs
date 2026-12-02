@@ -2068,6 +2068,11 @@ impl AimMouse {
         self.battle_drawn.is_some_and(|drawn| frame <= drawn + 3) && !self.pause_menu_shown(frame)
     }
 
+    /// the Screen drawn at `frame`, if any, as the transform last marked it
+    pub fn active_screen(&self, frame: u64) -> Option<Screen> {
+        self.transform.active(frame)
+    }
+
     /// whether the Fiend's Cauldron is shown, frame as for pause_menu_shown.
     pub fn cauldron_shown(&self, frame: u64) -> bool {
         self.transform.cauldron_shown(frame)

@@ -1,6 +1,8 @@
 //! PICA200 GPU emulation
 
 pub mod backend;
+pub mod probe;
+pub mod submit;
 pub mod blend;
 #[cfg(feature = "vulkan")]
 mod device;
@@ -468,12 +470,32 @@ impl Gpu {
                 Err(error) => log::error!("the GPU could not transfer a buffer, {error}"),
             }
         }
+        // each kind of transfer the CPU does, said once, to see why the GPU turned it down
+        {
+            static SEEN: std::sync::Mutex<Vec<(u32, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+            let key = (input_base, output_base, input_width << 16 | input_height, flags);
+            let mut seen = SEEN.lock().unwrap();
+            if seen.len() < 16 && !seen.contains(&key) {
+                seen.push(key);
+                log::info!(
+                    "display transfer on the CPU: 0x{input_base:08X} {input_width}x{input_height} {input_format:?} {} -> \
+                     0x{output_base:08X} {output_width}x{output_height} {output_format:?} {}, copy {copy_width}x{copy_height}, \
+                     scale {scale_x}x{scale_y}, flip {flip_vertically} (flags 0x{flags:08X})",
+                    if input_linear { "linear" } else { "tiled" },
+                    if output_tiled { "tiled" } else { "linear" },
+                );
+            }
+        }
+        let syncing = std::time::Instant::now();
         // four bytes a pixel covers every format either side uses
         self.sync_memory(memory, input_base, input_width * input_height * 4);
         self.sync_memory(memory, output_base, output_width * output_height * 4);
+        crate::probe::record(crate::probe::CPU_SYNC, syncing);
         if copy_width == 0 || copy_height == 0 {
             return;
         }
+        let converting = std::time::Instant::now();
+        let _converted = ConvertTimer(converting);
 
         let mut input = vec![0u8; (input_width * input_height) as usize * input_bpp];
         memory.read(input_base, &mut input);
@@ -494,6 +516,24 @@ impl Gpu {
             && copy_height * 2 <= input_height
         {
             halve_tiles(&input, input_width, &mut output, output_width, (copy_width, copy_height));
+            memory.write(output_base, &output);
+            self.transfers += 1;
+            return;
+        }
+
+        // a tiled RGBA8 buffer copied as it is into a linear RGB8 one (Kid Icarus
+        // turns its bottom screen into its framebuffer like this every frame):
+        // the same pixels the loop below makes, a byte copy each, without its
+        // averaging and its decode and encode, which took 3.8 ms a frame on PS5
+        if (scale_x, scale_y) == (1, 1)
+            && !flip_vertically
+            && !input_linear
+            && !output_tiled
+            && input_format == ColorFormat::Rgba8
+            && output_format == ColorFormat::Rgb8
+            && !std::env::var_os("ZAKURO_TRACE_PIXELS").is_some()
+        {
+            rgba8_tiles_to_rgb8_rows(&input, input_width, &mut output, output_width, (copy_width, copy_height));
             memory.write(output_base, &output);
             self.transfers += 1;
             return;
@@ -1453,6 +1493,21 @@ fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {
 }
 
 #[inline]
+/// a tiled RGBA8 buffer (ABGR in memory) into linear RGB8 rows (BGR), size
+/// pixels from the top left of both, as the display transfer's loop converts them
+fn rgba8_tiles_to_rgb8_rows(input: &[u8], input_width: u32, output: &mut [u8], output_width: u32, (width, height): (u32, u32)) {
+    for y in 0..height {
+        let row = (y * output_width) as usize * 3;
+        for x in 0..width {
+            let src = morton(x, y, input_width, 4);
+            let dst = row + x as usize * 3;
+            if let (Some(from), Some(to)) = (input.get(src..src + 4), output.get_mut(dst..dst + 3)) {
+                to.copy_from_slice(&[from[1], from[2], from[3]]);
+            }
+        }
+    }
+}
+
 fn morton(x: u32, y: u32, width: u32, bytes_per_pixel: usize) -> usize {
     format::morton_offset(x, y, width, bytes_per_pixel as u32) as usize
 }
@@ -2544,5 +2599,37 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+}
+
+/// records the CPU's display-transfer conversion time when dropped
+struct ConvertTimer(std::time::Instant);
+
+impl Drop for ConvertTimer {
+    fn drop(&mut self) {
+        crate::probe::record(crate::probe::CPU_CONVERT, self.0);
+    }
+}
+
+#[cfg(test)]
+mod rgba8_to_rgb8_tests {
+    use super::*;
+
+    #[test]
+    fn the_fast_copy_matches_decoding_and_encoding_each_pixel() {
+        let (in_width, out_width, width, height) = (256u32, 240u32, 240u32, 320u32);
+        let input: Vec<u8> = (0..(in_width * 512 * 4) as usize).map(|i| (i * 37 % 251) as u8).collect();
+        let mut fast = vec![0u8; (out_width * height * 3) as usize];
+        rgba8_tiles_to_rgb8_rows(&input, in_width, &mut fast, out_width, (width, height));
+        let mut slow = vec![0u8; fast.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let src = morton(x, y, in_width, 4);
+                let dst = (y * out_width + x) as usize * 3;
+                let pixel = ColorFormat::Rgba8.decode(&input[src..src + 4]);
+                ColorFormat::Rgb8.encode(pixel, &mut slow[dst..dst + 3]);
+            }
+        }
+        assert_eq!(fast, slow);
     }
 }

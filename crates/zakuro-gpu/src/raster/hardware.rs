@@ -946,6 +946,8 @@ struct Frame {
     ring: Buffer,
     /// the batch it holds while the GPU may still be running it
     pending: Option<u64>,
+    /// the submission thread's ticket for handing it to the GPU, 0 when submitted in place
+    ticket: u64,
 }
 
 /// a display transfer's registers, taken apart
@@ -1612,10 +1614,13 @@ fn compile_pipeline(
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
+    let start = std::time::Instant::now();
     // safe bc every state the create info points at lives till it returns
-    unsafe { device.create_graphics_pipelines(cache, &[info], None) }
+    let made = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
         .map(|pipelines| pipelines[0])
-        .map_err(|(_, error)| format!("could not create a pipeline, {error}"))
+        .map_err(|(_, error)| format!("could not create a pipeline, {error}"));
+    crate::probe::record(crate::probe::PIPELINES, start);
+    made
 }
 
 pub struct Hardware {
@@ -1895,7 +1900,7 @@ impl Hardware {
             let mut hardware = Hardware {
                 ring: unmade(),
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
-                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None }).collect(),
+                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None, ticket: 0 }).collect(),
                 blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() },
                 _shared: shared,
                 direct,
@@ -2066,8 +2071,8 @@ impl Hardware {
     /// draws at a multiple of the console's res, b4 anything's drawn, when the GPU can scale surfaces, and says the one it took
     pub fn set_scale(&mut self, scale: u32) -> u32 {
         if self.surfaces.is_empty() && self.blits {
-            // up to 8, and no more than keeps the biggest buffers (1024 pixels across) inside what the GPU makes
-            self.scale = scale.clamp(1, 8).min((self.max_image_size / 1024).max(1));
+            // up to 9 (2160 lines, 4K), and no more than keeps the biggest buffers (1024 pixels across) inside what the GPU makes
+            self.scale = scale.clamp(1, 9).min((self.max_image_size / 1024).max(1));
         }
         self.scale
     }
@@ -4589,6 +4594,15 @@ impl Hardware {
     /// the output stays on the GPU, and a copy of it heads for the host in the same batch,
     /// which goes to the GPU right away w/o waiting for it
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
+        let start = std::time::Instant::now();
+        let done = self.display_transfer_timed(memory, transfer);
+        if matches!(done, Ok(true)) {
+            crate::probe::record(crate::probe::TRANSFERS, start);
+        }
+        done
+    }
+
+    fn display_transfer_timed<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
         let t = transfer;
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
@@ -5589,17 +5603,33 @@ impl Hardware {
             // safe bc it was begun when the batch began, outside rendering
             unsafe { self.device.cmd_end_query(self.commands, pool, 0) };
         }
+        let retiring = std::time::Instant::now();
         self.retire_finished()?;
+        crate::probe::record(crate::probe::RETIRE, retiring);
         if self.free.is_empty() {
+            let waiting = std::time::Instant::now();
             self.block(Wait::Room)?;
+            crate::probe::record(crate::probe::ROOM, waiting);
         }
         // safe bc the command buffer is recording and gets submitted once
-        unsafe {
-            self.device.end_command_buffer(self.commands).map_err(vk_error("end a command buffer"))?;
-            let buffers = [self.commands];
+        unsafe { self.device.end_command_buffer(self.commands).map_err(vk_error("end a command buffer"))? };
+        let (device, queue, commands, fence) = (self.device.clone(), self.queue, self.commands, self.fence);
+        // on the submission thread when it's on: nothing records into this command
+        // buffer or waits on its fence till the ticket says the job has run
+        let ticket = crate::submit::run(move || {
+            let submitting = std::time::Instant::now();
+            let buffers = [commands];
             let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
-            self.device.queue_submit(self.queue, &submit, self.fence).map_err(vk_error("submit"))?;
-        }
+            // safe bc the command buffer was ended above and is submitted once
+            if let Err(error) = unsafe { device.queue_submit(queue, &submit, fence) } {
+                log::error!("the GPU did not take a batch, {error}");
+            }
+            crate::probe::record(crate::probe::SUBMIT, submitting);
+            // safe bc the fence is ours and was just submitted
+            if unsafe { device.get_fence_status(fence) } == Ok(true) {
+                crate::probe::count(crate::probe::ALREADY_DONE);
+            }
+        });
         self.recording = false;
         let next = self.free.pop().expect("a frame was freed above");
         let submitted = Frame {
@@ -5607,6 +5637,7 @@ impl Hardware {
             fence: std::mem::replace(&mut self.fence, next.fence),
             ring: std::mem::replace(&mut self.ring, next.ring),
             pending: Some(self.batch),
+            ticket,
         };
         self.in_flight.push_back(submitted);
         for surface in &mut self.surfaces {
@@ -5713,6 +5744,10 @@ impl Hardware {
     /// frees the batches the GPU already finished, oldest first
     fn retire_finished(&mut self) -> Result<(), String> {
         while let Some(frame) = self.in_flight.front() {
+            // a batch the submission thread hasn't handed over yet isn't done either
+            if !crate::submit::has_run(frame.ticket) {
+                break;
+            }
             // safe bc it's a fence of ours, submitted w/ its batch
             let done = unsafe { self.device.get_fence_status(frame.fence) }.map_err(vk_error("ask the GPU"))?;
             if !done {
@@ -5726,6 +5761,8 @@ impl Hardware {
     /// waits for the oldest batch in flight and frees what it used
     fn retire_oldest(&mut self) -> Result<(), String> {
         let Some(mut frame) = self.in_flight.pop_front() else { return Ok(()) };
+        // its fence is waited on below, so it must have been submitted
+        crate::submit::wait(std::mem::take(&mut frame.ticket));
         // safe bc the fence belongs to the batch, and the command buffer only gets reset once the GPU is done w/ it
         unsafe {
             self.device.wait_for_fences(&[frame.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
@@ -6036,6 +6073,7 @@ impl Drop for Hardware {
     fn drop(&mut self) {
         // the compiler first, it uses the cache, the layout and the modules
         let unclaimed = self.compiler.finish();
+        crate::submit::drain();
         // safe bc this waits for the GPU b4 anything it uses goes
         unsafe {
             let _ = self.device.device_wait_idle();

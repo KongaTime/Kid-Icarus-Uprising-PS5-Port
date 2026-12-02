@@ -5,6 +5,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use ash::vk;
+pub use ash::vk::PFN_vkGetInstanceProcAddr;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::vulkan_overlay::OverlayPainter;
@@ -108,6 +109,12 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
+    /// the submission thread's tickets: each frame slot's last present job, and the
+    /// last present job of all (see crate::submit)
+    tickets: [u64; FRAMES_IN_FLIGHT],
+    last_present: u64,
+    /// set by a present job made on the submission thread that found the swapchain stale
+    presented_stale: Arc<std::sync::atomic::AtomicBool>,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -147,34 +154,103 @@ impl VulkanPresenter {
             .window_handle()
             .map_err(|e| fail(format!("no window handle: {e}")))?;
 
+        let extensions = ash_window::enumerate_required_extensions(display.as_raw())
+            .map_err(vk_fail("querying surface extensions"))?;
+        Self::with_surface(entry, extensions, false, |entry, instance| {
+            let surface = unsafe {
+                ash_window::create_surface(
+                    entry, instance, display.as_raw(), window_handle.as_raw(), None,
+                )
+            }
+            .map_err(vk_fail("creating the window surface"))?;
+            Ok((surface, None, size))
+        })
+    }
+
+    /// Present directly to a display through a platform's Vulkan driver.
+    ///
+    /// # Safety
+    ///
+    /// The driver entry point must implement Vulkan and remain callable until
+    /// the presenter and any shared renderer devices are dropped.
+    pub unsafe fn new_direct_display(
+        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+    ) -> Result<Self, PresentError> {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr })
+        };
+        let mut presenter = unsafe {
+            Self::from_platform_surface(
+                entry,
+                &[ash::khr::surface::NAME, ash::khr::display::NAME],
+                direct_display_surface,
+            )
+        }?;
+        presenter.set_layout(ScreenLayout::TopOnly);
+        Ok(presenter)
+    }
+
+    /// Create a presenter from a platform-supplied Vulkan loader and surface.
+    ///
+    /// The callback transfers ownership of the surface and may pin the physical
+    /// device that owns it, as required by direct display surfaces. It must
+    /// create the surface from the supplied instance with the default allocator.
+    ///
+    /// # Safety
+    ///
+    /// The entry must stay callable for the presenter's lifetime. The callback
+    /// must return a valid surface and, if supplied, a device from this instance.
+    pub unsafe fn from_platform_surface(
+        entry: ash::Entry,
+        extensions: &[&CStr],
+        create_surface: impl FnOnce(
+            &ash::Entry,
+            &ash::Instance,
+        ) -> Result<(vk::SurfaceKHR, vk::PhysicalDevice, (u32, u32)), PresentError>,
+    ) -> Result<Self, PresentError> {
+        let extensions: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
+        Self::with_surface(entry, &extensions, true, |entry, instance| {
+            let (surface, physical, size) = create_surface(entry, instance)?;
+            Ok((surface, Some(physical), size))
+        })
+    }
+
+    fn with_surface(
+        entry: ash::Entry,
+        extensions: &[*const std::ffi::c_char],
+        require_hardware: bool,
+        create_surface: impl FnOnce(
+            &ash::Entry,
+            &ash::Instance,
+        ) -> Result<(vk::SurfaceKHR, Option<vk::PhysicalDevice>, (u32, u32)), PresentError>,
+    ) -> Result<Self, PresentError> {
         // 1.3, which the renderer needs to share the device
         let application = vk::ApplicationInfo::default()
             .application_name(c"Zakuro")
             .application_version(vk::make_api_version(0, 0, 1, 0))
             .engine_name(c"Zakuro")
             .api_version(vk::API_VERSION_1_3);
-
-        let extensions = ash_window::enumerate_required_extensions(display.as_raw())
-            .map_err(vk_fail("querying surface extensions"))?
-            .to_vec();
-
-        let instance = crate::instance::new(&entry, &application, &extensions)
+        let instance = crate::instance::new(&entry, &application, extensions)
             .map_err(vk_fail("creating the instance"))?;
-
+        let (surface, physical, size) = match create_surface(&entry, &instance) {
+            Ok(output) => output,
+            Err(error) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(error);
+            }
+        };
         let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
-        let surface = unsafe {
-            ash_window::create_surface(
-                &entry,
-                &instance,
-                display.as_raw(),
-                window_handle.as_raw(),
-                None,
-            )
-        }
-        .map_err(vk_fail("creating the surface"))?;
-
         let (physical_device, queue_family) =
-            pick_device(&instance, &surface_instance, surface)?;
+            match pick_device(&instance, &surface_instance, surface, physical) {
+                Ok(device) => device,
+                Err(error) => {
+                    unsafe {
+                        surface_instance.destroy_surface(surface, None);
+                        instance.destroy_instance(None);
+                    }
+                    return Err(error);
+                }
+            };
 
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) };
@@ -185,7 +261,7 @@ impl VulkanPresenter {
         // the renderer draws on this device too when it can,
         // so the screens it draws get shown from its images instead of copied out and back up again,
         // ZAKURO_COPY_SCREENS keeps the copies
-        let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
+        let copy = !require_hardware && std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
         let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
         let shared = if copy || !can_render(&instance, physical_device, queue_family) {
             None
@@ -195,6 +271,13 @@ impl VulkanPresenter {
                 .ok()
                 .map(Arc::new)
         };
+        if require_hardware && shared.is_none() {
+            unsafe {
+                surface_instance.destroy_surface(surface, None);
+                instance.destroy_instance(None);
+            }
+            return Err(fail("the Vulkan display device cannot run the hardware renderer"));
+        }
         // not destroyed on the way out of a failure below, which leaves what was made from it, like everything else here does
         let shared = ManuallyDrop::new(shared);
         let device = match shared.as_deref() {
@@ -408,6 +491,9 @@ impl VulkanPresenter {
             integer: false,
             stereo: Stereo::default(),
             stale: false,
+            tickets: [0; FRAMES_IN_FLIGHT],
+            last_present: 0,
+            presented_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         presenter.build_swapchain()?;
@@ -562,6 +648,7 @@ impl VulkanPresenter {
     fn upload(&mut self, index: usize, image: &ScreenImage<'_>) -> Result<(), PresentError> {
         if self.screens[index].width != image.width || self.screens[index].height != image.height
         {
+            crate::submit::drain();
             unsafe { self.device.device_wait_idle() }.map_err(vk_fail("waiting for idle"))?;
             let old = std::mem::replace(
                 &mut self.screens[index],
@@ -599,6 +686,11 @@ impl VulkanPresenter {
     /// does a present wait for the display, instead of handing the frame over and moving on
     pub fn waits_for_display(&self) -> bool {
         self.waits
+    }
+
+    /// the window's size in pixels, what overlay positions are measured in
+    pub fn window_size(&self) -> (u32, u32) {
+        self.window
     }
 
     /// what a screen gets drawn from this frame, pixels uploaded to its own image or one of the renderer's images the frame's set points at
@@ -819,6 +911,7 @@ impl Presenter for VulkanPresenter {
             // nothing gets built, and stale stays set till the window's restored to a size again,
             // so the guard below for an empty extent must not come first
             self.defer(overlay);
+            crate::submit::drain();
             unsafe { self.device.device_wait_idle() }.map_err(vk_fail("waiting for idle"))?;
             self.build_swapchain()?;
             if self.extent.width == 0 || self.extent.height == 0 {
@@ -834,6 +927,13 @@ impl Presenter for VulkanPresenter {
 
         let frame = self.frame;
         let fence = self.in_flight[frame];
+        // the fence was submitted by this slot's last present job, and the swapchain
+        // is used only once the last present has been made
+        crate::submit::wait(self.tickets[frame]);
+        crate::submit::wait(self.last_present);
+        if self.presented_stale.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.stale = true;
+        }
         unsafe {
             self.device
                 .wait_for_fences(&[fence], true, u64::MAX)
@@ -898,30 +998,59 @@ impl Presenter for VulkanPresenter {
             }
         }
 
-        let wait = [self.image_available[frame]];
-        let signal = [self.render_finished[frame]];
-        let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let buffers = [command_buffer];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait)
-            .wait_dst_stage_mask(&stages)
-            .command_buffers(&buffers)
-            .signal_semaphores(&signal);
-        unsafe {
-            self.device
-                .queue_submit(self.queue, &[submit], fence)
-                .map_err(vk_fail("submitting"))?;
-        }
-
-        let swapchains = [self.swapchain];
-        let indices = [image_index];
-        let present = vk::PresentInfoKHR::default()
-            .wait_semaphores(&signal)
-            .swapchains(&swapchains)
-            .image_indices(&indices);
-        let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        let (device, swapchain_device, queue) = (self.device.clone(), self.swapchain_device.clone(), self.queue);
+        let (waiting, signalled, swapchain) = (self.image_available[frame], self.render_finished[frame], self.swapchain);
+        let threaded = crate::submit::threaded();
+        let presented_stale = self.presented_stale.clone();
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let reported = outcome.clone();
+        // after the renderer's submissions for the frame, on the submission thread when it's on
+        let ticket = crate::submit::run(move || {
+            let wait = [waiting];
+            let signal = [signalled];
+            let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let buffers = [command_buffer];
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait)
+                .wait_dst_stage_mask(&stages)
+                .command_buffers(&buffers)
+                .signal_semaphores(&signal);
+            // safe bc the command buffer was recorded above and the fence was reset for it
+            if let Err(error) = unsafe { device.queue_submit(queue, &[submit], fence) } {
+                *reported.lock().unwrap() = Some(Err(error));
+                return;
+            }
+            let swapchains = [swapchain];
+            let indices = [image_index];
+            let present = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signal)
+                .swapchains(&swapchains)
+                .image_indices(&indices);
+            // safe bc the image was acquired for this frame and the swapchain is not used elsewhere till the ticket's done
+            let result = unsafe { swapchain_device.queue_present(queue, &present) };
+            if threaded {
+                // nobody waits for this one: the next frame looks at what it said
+                match result {
+                    Ok(false) => {}
+                    Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        presented_stale.store(true, std::sync::atomic::Ordering::Release)
+                    }
+                    Err(error) => log::error!("presenting failed, {error}"),
+                }
+            }
+            *reported.lock().unwrap() = Some(result);
+        });
+        self.tickets[frame] = ticket;
+        self.last_present = ticket;
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
+        if threaded {
+            if suboptimal {
+                self.stale = true;
+            }
+            return Ok(());
+        }
+        let result = outcome.lock().unwrap().take().expect("the present job ran in place");
 
         match result {
             Ok(false) if !suboptimal => Ok(()),
@@ -967,6 +1096,7 @@ impl Presenter for VulkanPresenter {
 impl Drop for VulkanPresenter {
     fn drop(&mut self) {
         unsafe {
+            crate::submit::drain();
             let _ = self.device.device_wait_idle();
             for screen in std::mem::replace(&mut self.screens, [Screen::null(), Screen::null(), Screen::null()]) {
                 screen.destroy(&self.device, self.descriptor_pool);
@@ -1014,16 +1144,104 @@ impl Drop for VulkanPresenter {
 
 // setup helpers
 
+fn direct_display_surface(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+) -> Result<(vk::SurfaceKHR, vk::PhysicalDevice, (u32, u32)), PresentError> {
+    let display_api = ash::khr::display::Instance::new(entry, instance);
+    let devices = unsafe { instance.enumerate_physical_devices() }
+        .map_err(vk_fail("enumerating display devices"))?;
+    for physical in devices {
+        let displays = unsafe { display_api.get_physical_device_display_properties(physical) }
+            .map_err(vk_fail("enumerating displays"))?;
+        if displays.is_empty() {
+            continue;
+        }
+        let planes = unsafe {
+            display_api.get_physical_device_display_plane_properties(physical)
+        }
+        .map_err(vk_fail("enumerating display planes"))?;
+        for properties in displays {
+            if !properties.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+                continue;
+            }
+            let mut modes = unsafe {
+                display_api.get_display_mode_properties(physical, properties.display)
+            }
+            .map_err(vk_fail("enumerating display modes"))?;
+            modes.sort_by_key(|mode| {
+                let extent = mode.parameters.visible_region;
+                (
+                    extent != properties.physical_resolution,
+                    mode.parameters.refresh_rate.abs_diff(60_000),
+                )
+            });
+            for (index, plane) in planes.iter().enumerate() {
+                if plane.current_display != vk::DisplayKHR::null()
+                    && plane.current_display != properties.display
+                {
+                    continue;
+                }
+                let index = index as u32;
+                let supported = unsafe {
+                    display_api.get_display_plane_supported_displays(physical, index)
+                }
+                .map_err(vk_fail("querying displays for plane"))?;
+                if !supported.contains(&properties.display) {
+                    continue;
+                }
+                for mode in &modes {
+                    let extent = mode.parameters.visible_region;
+                    let capabilities = unsafe {
+                        display_api.get_display_plane_capabilities(physical, mode.display_mode, index)
+                    }
+                    .map_err(vk_fail("querying display plane capabilities"))?;
+                    if !capabilities.supported_alpha.contains(vk::DisplayPlaneAlphaFlagsKHR::OPAQUE)
+                        || extent.width < capabilities.min_dst_extent.width
+                        || extent.height < capabilities.min_dst_extent.height
+                        || extent.width > capabilities.max_dst_extent.width
+                        || extent.height > capabilities.max_dst_extent.height
+                    {
+                        continue;
+                    }
+                    let info = vk::DisplaySurfaceCreateInfoKHR::default()
+                        .display_mode(mode.display_mode)
+                        .plane_index(index)
+                        .plane_stack_index(plane.current_stack_index)
+                        .transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                        .global_alpha(1.0)
+                        .alpha_mode(vk::DisplayPlaneAlphaFlagsKHR::OPAQUE)
+                        .image_extent(extent);
+                    let surface = unsafe { display_api.create_display_plane_surface(&info, None) }
+                        .map_err(vk_fail("creating the direct display surface"))?;
+                    log::info!(
+                        "direct display mode {}x{} at {:.2} Hz",
+                        extent.width,
+                        extent.height,
+                        mode.parameters.refresh_rate as f32 / 1000.0
+                    );
+                    return Ok((surface, physical, (extent.width, extent.height)));
+                }
+            }
+        }
+    }
+    Err(fail("no Vulkan direct display mode with an opaque plane"))
+}
+
 fn pick_device(
     instance: &ash::Instance,
     surface_instance: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    physical: Option<vk::PhysicalDevice>,
 ) -> Result<(vk::PhysicalDevice, u32), PresentError> {
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(vk_fail("enumerating devices"))?;
 
     let mut best: Option<(vk::PhysicalDevice, u32, u32)> = None;
     for device in devices {
+        if physical.is_some_and(|physical| physical != device) {
+            continue;
+        }
         let families = unsafe { instance.get_physical_device_queue_family_properties(device) };
         for (index, family) in families.iter().enumerate() {
             if !family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
@@ -1055,7 +1273,7 @@ fn pick_device(
     }
 
     best.map(|(device, family, _)| (device, family))
-        .ok_or_else(|| fail("no Vulkan device can present to this window"))
+        .ok_or_else(|| fail("no Vulkan device can present to this surface"))
 }
 
 fn choose_format(

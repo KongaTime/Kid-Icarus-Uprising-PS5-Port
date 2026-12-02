@@ -36,7 +36,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // GetMyScreenName, the user's name in eleven UTF 16 units
         0x0009 => {
             let mut name = [0u8; 24];
-            for (i, unit) in "Zakuro".encode_utf16().enumerate() {
+            // the console owner's name, as cfg gives it, at most the eleven units less the end
+            for (i, unit) in system.config.username.encode_utf16().take(11).enumerate() {
                 name[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }
             let words: Vec<u32> = name.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();

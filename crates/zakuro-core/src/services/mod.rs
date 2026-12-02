@@ -103,6 +103,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         header.translate_params()
     );
 
+    let timed = system.host_timings.as_ref().map(|_| std::time::Instant::now());
     let handled = match name.as_str() {
         "srv:" | "srv:pm" => srv::handle(system, &buffer, header),
         "APT:U" | "APT:A" | "APT:S" => apt::handle(system, &buffer, header),
@@ -126,6 +127,9 @@ pub fn handle_request(system: &mut System, target: Target) {
         "dlp:SRVR" => dlp::handle(system, &buffer, header),
         _ => misc::handle(system, &buffer, header, &name),
     };
+    if let (Some(timing), Some(start)) = (&mut system.host_timings, timed) {
+        timing.services.entry((name.clone(), command)).or_default().record(start);
+    }
 
     if !handled {
         if is_network_service(&name) {

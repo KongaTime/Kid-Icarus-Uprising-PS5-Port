@@ -7,3 +7,13 @@
 
 # menu editor scratch export
 menu-layout-export.txt
+
+# PS5 port: art made from the game's or the player's own pictures, and what is
+# built from it, stay on the machine that builds the title (kiu/ps5/README.md)
+/kiu/ps5/title-art/
+/kiu/ps5/icon0.png
+/kiu/ps5/pic0.dds
+/kiu/ps5/pic1.dds
+/kiu/ps5/menu/*.webp
+/kiu/ps5/menu/*.png
+/kiu/ps5/menu/menu-assets.bin

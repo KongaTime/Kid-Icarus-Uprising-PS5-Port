@@ -76,21 +76,7 @@ impl RomFs {
     /// parses an image that's already the level 3 dir structure, w/ no IVFC hash tree in front of it
     pub fn parse_level3(data: &[u8], base: u64) -> Result<RomFs, FsError> {
         let r = Reader::new(data).at(base as usize)?;
-        let header_len = r.u32(0x00)?;
-        if header_len != 0x28 {
-            return Err(FsError::BadRomFs("level 3 header is not 0x28 bytes"));
-        }
-        let header = Level3Header {
-            dir_hash_offset: r.u32(0x04)?,
-            dir_hash_size: r.u32(0x08)?,
-            dir_meta_offset: r.u32(0x0C)?,
-            dir_meta_size: r.u32(0x10)?,
-            file_hash_offset: r.u32(0x14)?,
-            file_hash_size: r.u32(0x18)?,
-            file_meta_offset: r.u32(0x1C)?,
-            file_meta_size: r.u32(0x20)?,
-            file_data_offset: r.u32(0x24)?,
-        };
+        let header = Self::level3_header(&r)?;
 
         let dir_meta = r
             .bytes(header.dir_meta_offset as usize, header.dir_meta_size as usize)?
@@ -107,6 +93,40 @@ impl RomFs {
             header,
             dir_meta,
             file_meta,
+        })
+    }
+
+    pub(crate) fn parse_streamed(image: &crate::RomImage, offset: u64, size: u64) -> Result<Self, FsError> {
+        let read = |relative: u64, count: usize| {
+            if relative.checked_add(count as u64).filter(|end| *end <= size).is_none() {
+                return Err(FsError::BadRomFs("metadata extends past the RomFS partition"));
+            }
+            let absolute = offset.checked_add(relative).ok_or(FsError::BadRomFs("metadata offset overflow"))?;
+            image.read_range(absolute, count)
+        };
+        let relative = Self::level3_offset(&read(0, 0x60)?)?;
+        let level3 = read(relative, 0x28)?;
+        let header = Self::level3_header(&Reader::new(&level3))?;
+        let dir_meta = read(relative + u64::from(header.dir_meta_offset), header.dir_meta_size as usize)?.into_owned();
+        let file_meta = read(relative + u64::from(header.file_meta_offset), header.file_meta_size as usize)?.into_owned();
+        Ok(Self { base: offset + relative, header, dir_meta, file_meta })
+    }
+
+    fn level3_header(r: &Reader<'_>) -> Result<Level3Header, FsError> {
+        let header_len = r.u32(0x00)?;
+        if header_len != 0x28 {
+            return Err(FsError::BadRomFs("level 3 header is not 0x28 bytes"));
+        }
+        Ok(Level3Header {
+            dir_hash_offset: r.u32(0x04)?,
+            dir_hash_size: r.u32(0x08)?,
+            dir_meta_offset: r.u32(0x0C)?,
+            dir_meta_size: r.u32(0x10)?,
+            file_hash_offset: r.u32(0x14)?,
+            file_hash_size: r.u32(0x18)?,
+            file_meta_offset: r.u32(0x1C)?,
+            file_meta_size: r.u32(0x20)?,
+            file_data_offset: r.u32(0x24)?,
         })
     }
 
