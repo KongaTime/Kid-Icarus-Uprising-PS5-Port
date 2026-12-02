@@ -108,7 +108,7 @@ game itself, so it has to be made from your own cartridge image.
 Building today needs a PC with the PS5 homebrew toolchain; the steps are in
 [`kiu/ps5/README.md`](kiu/ps5/README.md). In short: 3dsrecomp generates the native
 code from your `.3ds`, it is compiled for the PS5, linked with the port into the
-title `PPSA99429`, and copied to `/data/homebrew/PPSA99429` with your `.3ds` beside
+title `PPSA99423`, and copied to `/data/homebrew/PPSA99423` with your `.3ds` beside
 it. A plug-and-play version that needs no PC is the goal for a later release.
 
 The title art, icon, backdrop and achievement pictures are made locally from art you
