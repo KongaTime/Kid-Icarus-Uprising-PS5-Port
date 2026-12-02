@@ -666,6 +666,10 @@ fn render(rom: &Path, data_dir: &Path) -> Result<(), Box<dyn std::error::Error>>
     #[allow(unused_unsafe)]
     unsafe {
         std::env::set_var("ZAKURO_GPU_SHADERS", "1");
+        // The renderer keeps its compiled pipelines under XDG_CACHE_HOME (or HOME),
+        // neither of which a PS5 title has: without this every run compiled them all
+        // again, a stutter at each new stage and effect. They go beside the saves.
+        std::env::set_var("XDG_CACHE_HOME", data_dir.join("cache"));
         // GPU work and readback diagnostics, logged every 600 batches, while the
         // 4K stalls are being tracked down. An empty `zakuro-gpu-times.txt` next to
         // the app turns them on.
