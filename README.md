@@ -26,13 +26,29 @@ with a single widescreen picture, DualSense controls and its own title menu.
 - **On-screen keyboard** for names, in the menu's style.
 - **Title menu** with Play, Achievements, Settings and Exit.
 
+## Screenshots
+
+Captured on a PS5.
+
+<p align="center">
+  <img src="docs/ps5/gyro-flight.jpg" alt="Flying with gyro aiming on" width="400">
+  <img src="docs/ps5/sky-battle.jpg" alt="An air battle" width="400">
+</p>
+<p align="center">
+  <img src="docs/ps5/city-flight.jpg" alt="Flying over the city" width="400">
+  <img src="docs/ps5/ground-battle.jpg" alt="A ground battle" width="400">
+</p>
+<p align="center">
+  <img src="docs/ps5/grenade.jpg" alt="A grenade on the ground" width="400">
+  <img src="docs/ps5/boss-fire.jpg" alt="A boss fight" width="400">
+</p>
+
 <p align="center">
   <img src="docs/ps5/achievement-banner.png" alt="An achievement unlocking" width="720">
 </p>
 
 <p align="center">
-  <img src="docs/ps5/treasure-hunt.jpg" alt="Palutena's Treasure Hunt on one screen" width="360">
-  <img src="docs/ps5/keyboard.jpg" alt="The on-screen keyboard" width="360">
+  <img src="docs/ps5/keyboard.jpg" alt="The on-screen keyboard" width="560">
 </p>
 
 ## Controls
