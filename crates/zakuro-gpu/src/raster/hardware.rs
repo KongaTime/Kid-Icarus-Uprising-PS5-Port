@@ -737,13 +737,16 @@ fn save_pipeline_cache(device: &ash::Device, cache: vk::PipelineCache, path: &st
     };
     let partial = path.with_extension(format!("{}.partial", std::process::id()));
     let size = data.len();
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&partial, data))
-        .and_then(|()| std::fs::rename(&partial, path));
+    // the PS5's file system says a folder that's there already exists, where create_dir_all expects it to say nothing,
+    // so a folder that couldn't be made shows up as the write failing instead
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let written = std::fs::write(&partial, data)
+        // the PS5's file system won't rename over a file, the old cache goes first there
+        .and_then(|()| std::fs::rename(&partial, path).or_else(|_| std::fs::remove_file(path).and_then(|()| std::fs::rename(&partial, path))));
     match written {
-        Ok(()) => log::debug!(target: "zakuro_gpu::pipelines", "kept {} KB of pipelines in {}", size / 1024, path.display()),
+        Ok(()) => log::info!(target: "zakuro_gpu::pipelines", "kept {} KB of pipelines in {}", size / 1024, path.display()),
         Err(error) => {
             log::warn!("could not save the pipeline cache to {}, {error}", path.display());
             let _ = std::fs::remove_file(&partial);
@@ -1180,6 +1183,44 @@ pub(crate) struct Dynamic {
     pub(crate) geometry: bool,
     /// sprite.geom, where the device runs it, b4 raster.frag in every pipeline, null elsewhere
     pub(crate) sprite: vk::ShaderModule,
+    /// the device makes pipelines in parts and links them (VK_EXT_graphics_pipeline_library)
+    pub(crate) libraries: bool,
+}
+
+/// the parts a pipeline is made of when the device makes them apart, in the order they're linked
+const PARTS: [vk::GraphicsPipelineLibraryFlagsEXT; 4] = [
+    vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE,
+    vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS,
+    vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER,
+    vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE,
+];
+
+/// what of a pipeline's key a part of it depends on, the rest left blank, so pipelines that share it share the part
+/// a scene's many programs mostly come w/ few combinations of the fragment stages, which are what takes the driver long
+fn part_key(part: vk::GraphicsPipelineLibraryFlagsEXT, key: &PipelineKey) -> PipelineKey {
+    let blank = PipelineKey { blend: None, logic_op: None, mask: 0, depth: key.depth, vertex: VertexStage::Placed, fragment: [0; FRAGMENT_CONSTANTS] };
+    match part {
+        vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE => match key.vertex {
+            VertexStage::Placed => blank,
+            _ => PipelineKey { vertex: VertexStage::Interpreted, ..blank },
+        },
+        vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS => PipelineKey { vertex: key.vertex, ..blank },
+        vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER => PipelineKey { fragment: key.fragment, ..blank },
+        _ => PipelineKey { blend: key.blend, logic_op: key.logic_op, mask: key.mask, ..blank },
+    }
+}
+
+/// a pipeline linked from parts made already, which the driver does without compiling anything, quick enough for a draw
+fn link_pipeline(device: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, parts: &[vk::Pipeline]) -> Result<vk::Pipeline, String> {
+    let mut libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(parts);
+    let info = vk::GraphicsPipelineCreateInfo::default().layout(layout).push_next(&mut libraries);
+    let start = std::time::Instant::now();
+    // safe bc the parts are this device's and live till it returns
+    let made = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
+        .map(|pipelines| pipelines[0])
+        .map_err(|(_, error)| format!("could not link a pipeline, {error}"));
+    crate::probe::record(crate::probe::LINKS, start);
+    made
 }
 
 /// every generic pipeline a draw can need when the blend state is dynamic, w/ the vertex stages draws have
@@ -1269,6 +1310,8 @@ enum Job {
     Translate(ProgramKey, Arc<Program>),
     /// a pipeline to compile, w/ its vertex shader's module
     Compile(PipelineKey, vk::ShaderModule),
+    /// a part of pipelines to compile, by its part key, w/ its vertex shader's module
+    Part(vk::GraphicsPipelineLibraryFlagsEXT, PipelineKey, vk::ShaderModule),
 }
 
 /// what the compiler thread made of a job
@@ -1276,6 +1319,7 @@ enum Made {
     /// the SPIR-V and the source it came from, programs that run the same share a module by it
     Translated(ProgramKey, Result<(Vec<u32>, String), String>),
     Compiled(PipelineKey, Result<vk::Pipeline, String>),
+    Part(vk::GraphicsPipelineLibraryFlagsEXT, PipelineKey, Result<vk::Pipeline, String>),
 }
 
 /// the jobs waiting for the compiler threads, translations first (they're quick and pipelines wait for them),
@@ -1285,6 +1329,8 @@ struct Queue {
     translations: VecDeque<Job>,
     generic: VecDeque<Job>,
     compiles: Vec<Job>,
+    /// whole pipelines to take the place of ones linked from parts, last of all, the linked ones draw meanwhile
+    upgrades: Vec<Job>,
     stopped: bool,
     /// pipelines compiled since the cache was last kept on disk, and when that was, a thread w/ nothing else to do sees to it
     compiled: usize,
@@ -1306,7 +1352,7 @@ struct Compiler {
 impl Compiler {
     /// the threads, compiling w/ a cache, a layout and a fragment shader that outlive them
     /// a slow driver takes a long while over a scene's pipelines, drawn thru the slower generic shader till then,
-    /// so there's one per core the emulation and the driver leave, up to three
+    /// so there's one per core the emulation and the driver leave, up to six
     fn start(
         device: ash::Device,
         cache: vk::PipelineCache,
@@ -1320,13 +1366,18 @@ impl Compiler {
             translations: VecDeque::new(),
             generic: VecDeque::new(),
             compiles: Vec::new(),
+            upgrades: Vec::new(),
             stopped: false,
             compiled: 0,
             saved: std::time::Instant::now(),
         };
         let queue = Arc::new((Mutex::new(waiting), Condvar::new()));
         let (sent, made) = mpsc::channel();
-        let count = thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 3));
+        // a fresh cache has a scene's draws on the generic shader till their own pipelines are made, which at 4K is
+        // what the GPU falls behind on, so the more threads clear that sooner, the emulation and submits keep two cores
+        let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+        let count = cores.saturating_sub(2).clamp(1, 6);
+        log::info!("{count} shader compiler threads for {cores} cores");
         let threads = (0..count)
             .map_while(|_| {
                 let (jobs, sent, device, kept) = (queue.clone(), sent.clone(), device.clone(), kept.clone());
@@ -1359,11 +1410,22 @@ impl Compiler {
         let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
         match job {
             Job::Translate(..) => waiting.translations.push_back(job),
-            Job::Compile(..) => waiting.compiles.push(job),
+            Job::Compile(..) | Job::Part(..) => waiting.compiles.push(job),
         }
         ready.notify_one();
         self.outstanding += 1;
         None
+    }
+
+    /// queues a whole pipeline to take the place of a linked one, after everything else
+    fn send_upgrade(&mut self, job: Job) {
+        if self.threads.is_empty() {
+            return;
+        }
+        let (queue, ready) = &*self.queue;
+        queue.lock().unwrap_or_else(PoisonError::into_inner).upgrades.push(job);
+        ready.notify_one();
+        self.outstanding += 1;
     }
 
     /// waits for the jobs the threads are on and drops the rest, giving back the pipelines they made that nobody took
@@ -1374,13 +1436,14 @@ impl Compiler {
         waiting.translations.clear();
         waiting.generic.clear();
         waiting.compiles.clear();
+        waiting.upgrades.clear();
         ready.notify_all();
         drop(waiting);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
         let made = self.made.try_iter().filter_map(|made| match made {
-            Made::Compiled(_, Ok(pipeline)) => Some(pipeline),
+            Made::Compiled(_, Ok(pipeline)) | Made::Part(_, _, Ok(pipeline)) => Some(pipeline),
             _ => None,
         });
         made.collect()
@@ -1409,7 +1472,7 @@ fn compile(
                 return;
             }
             if let Some(job) =
-                waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop())
+                waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop()).or_else(|| waiting.upgrades.pop())
             {
                 break job;
             }
@@ -1428,7 +1491,7 @@ fn compile(
             }
         };
         drop(waiting);
-        let compiles = matches!(job, Job::Compile(..));
+        let compiles = matches!(job, Job::Compile(..) | Job::Part(..));
         let made = work(job, device, cache, layout, fragments, dynamic, depth_format);
         lock().compiled += compiles as usize;
         if sent.send(made).is_err() {
@@ -1454,6 +1517,7 @@ fn work(
             let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2))
                 .unwrap_or_else(|_| Err("the translation panicked".to_owned()));
             let made = source.and_then(|source| Ok((glsl::compile(&source)?, source)));
+            crate::probe::record(crate::probe::TRANSLATIONS, started);
             match &made {
                 Ok(_) => log::debug!(
                     target: "zakuro_gpu::programs",
@@ -1473,13 +1537,19 @@ fn work(
         }
         Job::Compile(key, module) => {
             let modules = [module, fragment_module(fragments, &key)];
-            let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, depth_format);
+            let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, depth_format, vk::GraphicsPipelineLibraryFlagsEXT::empty());
             log::debug!(
                 target: "zakuro_gpu::pipelines",
                 "compiled a pipeline while drawing went on, in {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0
             );
             Made::Compiled(key, made)
+        }
+        Job::Part(part, key, module) => {
+            let modules = [module, fragment_module(fragments, &key)];
+            let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, depth_format, part);
+            crate::probe::record(crate::probe::PARTS, started);
+            Made::Part(part, key, made)
         }
     }
 }
@@ -1495,6 +1565,7 @@ fn compile_pipeline(
     flags: vk::PipelineCreateFlags,
     dynamic: Dynamic,
     depth_format: vk::Format,
+    part: vk::GraphicsPipelineLibraryFlagsEXT,
 ) -> Result<vk::Pipeline, String> {
     // and after the key's, SPRITE_BOUNDS, on when sprite.geom runs
     let sprite = dynamic.sprite != vk::ShaderModule::null();
@@ -1518,6 +1589,13 @@ fn compile_pipeline(
     if sprite {
         stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(dynamic.sprite).name(c"main"));
     }
+    // a part has only its own stages, the state it doesn't hold the driver leaves be
+    if !part.is_empty() {
+        let fragment = part.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+        let vertex = part.contains(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+        stages.retain(|stage| if stage.stage == vk::ShaderStageFlags::FRAGMENT { fragment } else { vertex });
+    }
+    let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
     let bindings = [vk::VertexInputBindingDescription::default()
         .binding(0)
         .stride(VERTEX_SIZE as u32)
@@ -1601,7 +1679,8 @@ fn compile_pipeline(
         .color_attachment_formats(&color_formats)
         .depth_attachment_format(depth_format)
         .stencil_attachment_format(depth_format);
-    let info = vk::GraphicsPipelineCreateInfo::default()
+    let flags = if part.is_empty() { flags } else { flags | vk::PipelineCreateFlags::LIBRARY_KHR };
+    let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags)
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -1614,6 +1693,9 @@ fn compile_pipeline(
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
+    if !part.is_empty() {
+        info = info.push_next(&mut library);
+    }
     let start = std::time::Instant::now();
     // safe bc every state the create info points at lives till it returns
     let made = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
@@ -1676,6 +1758,14 @@ pub struct Hardware {
     uniforms: Block,
     shading: Block,
     pipelines: QuickMap<PipelineKey, vk::Pipeline>,
+    /// are pipelines linked from parts till their whole ones are made
+    libraries: bool,
+    /// the parts made, by what they are and their part keys, None while the compiler is on one
+    parts: QuickMap<(vk::GraphicsPipelineLibraryFlagsEXT, PipelineKey), Option<vk::Pipeline>>,
+    /// the pipelines linked from parts whose whole ones aren't in yet
+    linked: QuickSet<PipelineKey>,
+    /// linked pipelines a whole one took the place of, kept till the end, a batch in flight may still use one
+    retired: Vec<vk::Pipeline>,
     /// the last pipeline a draw found made for its own key, the next draw mostly shares it, a pipeline stays in the map for good
     last_pipeline: Option<(PipelineKey, vk::Pipeline)>,
     /// made the first time a display transfer runs here
@@ -1946,6 +2036,10 @@ impl Hardware {
                 uniforms: Block::default(),
                 shading: Block::default(),
                 pipelines: QuickMap::default(),
+                libraries: false,
+                parts: QuickMap::default(),
+                linked: QuickSet::default(),
+                retired: Vec::new(),
                 last_pipeline: None,
                 transfer: None,
                 depth: None,
@@ -2042,6 +2136,15 @@ impl Hardware {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
             )?;
+            hardware.libraries = dynamic.libraries && !hardware.waits && !hardware.compiler.threads.is_empty();
+            log::info!(
+                "pipelines: dynamic blend {}, logic op {}, geometry shaders {}, {} generic made ahead, linked from parts {}",
+                dynamic.blend,
+                dynamic.logic_op,
+                dynamic.geometry,
+                if dynamic.blend && !hardware.waits { "are" } else { "are not" },
+                hardware.libraries
+            );
             // the generic pipelines, while the title starts, a draw that needs one b4 it's made makes it itself, like b4
             if dynamic.blend && !hardware.waits {
                 for key in generic_keys(hardware.shades) {
@@ -3314,7 +3417,9 @@ impl Hardware {
             vk::PipelineCreateFlags::empty(),
             self.dynamic,
             self.depth_format,
+            vk::GraphicsPipelineLibraryFlagsEXT::empty(),
         )?;
+        crate::probe::record(crate::probe::DRAW_COMPILES, started);
         log::debug!(
             target: "zakuro_gpu::pipelines",
             "compiled pipeline {} on the draw in {:.1} ms",
@@ -3330,7 +3435,8 @@ impl Hardware {
         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
         let started = std::time::Instant::now();
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
-        let pipeline = compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format).ok()?;
+        let pipeline =
+            compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format, vk::GraphicsPipelineLibraryFlagsEXT::empty()).ok()?;
         log::debug!(
             target: "zakuro_gpu::pipelines",
             "took pipeline {} from the cache in {:.1} ms",
@@ -3353,6 +3459,7 @@ impl Hardware {
             _ => VertexStage::Interpreted,
         };
         let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
+        crate::probe::count(crate::probe::DRAWS);
         if self.generic {
             return self.pipeline(generic);
         }
@@ -3365,7 +3472,18 @@ impl Hardware {
             self.last_pipeline = Some((key, pipeline));
             return Ok(pipeline);
         }
-        if !translating && self.compiler.asked.insert(key) {
+        if self.libraries {
+            // a whole one from the disk cache, otherwise one linked from parts, the parts made once for every pipeline sharing them
+            // a program still being translated gets the interpreter's linked meanwhile, its fragment part the same as it'll be
+            if self.compiler.asked.insert(key) {
+                if let Some(pipeline) = self.cached(key) {
+                    return Ok(pipeline);
+                }
+            }
+            if let Some(pipeline) = self.link(key, translating) {
+                return Ok(pipeline);
+            }
+        } else if !translating && self.compiler.asked.insert(key) {
             if let Some(pipeline) = self.cached(key) {
                 return Ok(pipeline);
             }
@@ -3379,10 +3497,81 @@ impl Hardware {
         if let VertexStage::Translated(_) = key.vertex {
             let interpreted = PipelineKey { vertex: VertexStage::Interpreted, ..key };
             if self.waits || self.pipelines.contains_key(&interpreted) {
+                crate::probe::count(crate::probe::INTERPRETED_DRAWS);
                 return self.pipeline(interpreted);
             }
         }
+        crate::probe::count(crate::probe::GENERIC_DRAWS);
         self.pipeline(generic)
+    }
+
+    /// a pipeline linked from its parts once they're all made, w/ the parts not made yet handed to the compiler
+    /// its whole one gets made after everything else and takes its place, the driver optimizes it as one
+    fn link(&mut self, key: PipelineKey, translating: bool) -> Option<vk::Pipeline> {
+        let mut parts = [vk::Pipeline::null(); PARTS.len()];
+        let mut ready = true;
+        for (slot, part) in PARTS.into_iter().enumerate() {
+            match self.part(part, &key) {
+                Some(made) => parts[slot] = made,
+                None => ready = false,
+            }
+            if !self.libraries {
+                return None;
+            }
+        }
+        if !ready {
+            return None;
+        }
+        let pipeline = match link_pipeline(&self.device, self.pipeline_cache, self.layout, &parts) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                self.stop_linking(&error);
+                return None;
+            }
+        };
+        self.pipelines.insert(key, pipeline);
+        self.last_pipeline = Some((key, pipeline));
+        if !translating {
+            self.linked.insert(key);
+            self.compiler.send_upgrade(Job::Compile(key, self.vertex_module(key.vertex)));
+        }
+        Some(pipeline)
+    }
+
+    /// a part of a key's pipeline when it's made, the parts w/o shaders made right here, the others handed to the compiler
+    fn part(&mut self, part: vk::GraphicsPipelineLibraryFlagsEXT, key: &PipelineKey) -> Option<vk::Pipeline> {
+        let part_key = part_key(part, key);
+        if let Some(&made) = self.parts.get(&(part, part_key)) {
+            return made;
+        }
+        let module = self.vertex_module(part_key.vertex);
+        let shaders = vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS | vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER;
+        if shaders.contains(part) {
+            self.parts.insert((part, part_key), None);
+            self.hand(Job::Part(part, part_key, module));
+            return self.parts.get(&(part, part_key)).copied().flatten();
+        }
+        let modules = [module, fragment_module(self.fragment_modules(), &part_key)];
+        let flags = vk::PipelineCreateFlags::empty();
+        match compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &part_key, flags, self.dynamic, self.depth_format, part) {
+            Ok(made) => {
+                self.parts.insert((part, part_key), Some(made));
+                Some(made)
+            }
+            Err(error) => {
+                self.stop_linking(&error);
+                None
+            }
+        }
+    }
+
+    /// back to whole pipelines only, when the driver turned a part or a link down, the keys asked for get asked again
+    fn stop_linking(&mut self, error: &str) {
+        if self.libraries {
+            log::warn!("pipelines are made whole from now on, {error}");
+            self.libraries = false;
+            self.compiler.asked.clear();
+        }
     }
 
     /// raster.frag leaving depth to the rasterizer, and working it out
@@ -3734,6 +3923,19 @@ impl Hardware {
             // the compiler said why
             Made::Translated(key, Err(_)) => {
                 self.translated.insert(key, Translation::Failed);
+            }
+            Made::Part(part, key, Ok(pipeline)) => {
+                self.parts.insert((part, key), Some(pipeline));
+            }
+            Made::Part(_, _, Err(error)) => self.stop_linking(&error),
+            // a whole pipeline taking the place of one linked from parts
+            Made::Compiled(key, Ok(pipeline)) if self.linked.remove(&key) => {
+                if let Some(linked) = self.pipelines.insert(key, pipeline) {
+                    self.retired.push(linked);
+                }
+                if self.last_pipeline.is_some_and(|(last, _)| last == key) {
+                    self.last_pipeline = None;
+                }
             }
             Made::Compiled(key, Ok(pipeline)) => match self.pipelines.entry(key) {
                 Entry::Vacant(entry) => {
@@ -6118,8 +6320,12 @@ impl Drop for Hardware {
                 self.device.destroy_buffer(samples.buffer, None);
                 self.device.free_memory(samples.memory, None);
             }
-            for &pipeline in self.pipelines.values().chain(&unclaimed) {
+            for &pipeline in self.pipelines.values().chain(&unclaimed).chain(&self.retired) {
                 self.device.destroy_pipeline(pipeline, None);
+            }
+            // the parts after the pipelines linked from them
+            for &part in self.parts.values().flatten() {
+                self.device.destroy_pipeline(part, None);
             }
             for &sampler in self.samplers.values() {
                 self.device.destroy_sampler(sampler, None);
@@ -6302,6 +6508,12 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         extensions.push(ash::ext::extended_dynamic_state2::NAME.as_ptr());
     }
+    dynamic.libraries = makes_parts(instance, physical);
+    if dynamic.libraries {
+        extensions.push(ash::khr::pipeline_library::NAME.as_ptr());
+        extensions.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+    }
+    let mut library_state = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
     let mut blend_state = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
         .extended_dynamic_state3_color_blend_enable(true)
         .extended_dynamic_state3_color_blend_equation(true)
@@ -6331,12 +6543,33 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         info = info.push_next(&mut logic_op_state);
     }
+    if dynamic.libraries {
+        info = info.push_next(&mut library_state);
+    }
     // safe bc the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
     // safe bc it's a queue the device was made w/
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
     Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic })
+}
+
+/// does the device make pipelines in parts, ZAKURO_WHOLE_PIPELINES set makes them whole, to compare the two
+fn makes_parts(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    if std::env::var_os("ZAKURO_WHOLE_PIPELINES").is_some() {
+        return false;
+    }
+    // safe bc the physical device came from this instance
+    let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let has = |name: &std::ffi::CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+    if !has(ash::khr::pipeline_library::NAME) || !has(ash::ext::graphics_pipeline_library::NAME) {
+        return false;
+    }
+    let mut supported = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+    // safe for the same reason, w/ a struct that lives as long
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    supported.graphics_pipeline_library == vk::TRUE
 }
 
 /// which of the blend state the device lets draws set as they go, none w/ ZAKURO_STATIC_BLEND set, to compare the two

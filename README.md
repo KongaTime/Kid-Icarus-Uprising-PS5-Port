@@ -22,6 +22,9 @@ with a single widescreen picture, DualSense controls and its own title menu.
 - **DualSense controls**: left stick to move, right stick to aim, and optional
   **gyro aiming** (L3 + R3 turns it on and off, with a pop-up).
 - **Stereo audio** with steady timing.
+- **Little shader stutter**: shaders are built in reusable parts on background
+  threads and kept between runs, so a new area's first visit only dips briefly and
+  later visits stay at 60.
 - **18 achievements** with a styled banner, a chime and a list on the title menu.
 - **On-screen keyboard** for names, in the menu's style.
 - **Title menu** with Play, Achievements, Settings and Exit.
